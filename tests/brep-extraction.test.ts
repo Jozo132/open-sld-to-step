@@ -28,7 +28,7 @@ import { isParasolidBuffer } from '../src/parser/Sw3DStorageParser.js';
 // ── Locate the NIST sample files ────────────────────────────────────────────
 
 const ROOT = resolve(process.cwd());
-const DOWNLOADS_DIR = join(ROOT, 'downloads', 'nist');
+const DOWNLOADS_DIR = process.env.NIST_SAMPLES_DIR ?? join(ROOT, 'downloads', 'nist');
 
 /** Recursively find all .SLDPRT files under a directory. */
 function findSldprtFiles(dir: string): string[] {

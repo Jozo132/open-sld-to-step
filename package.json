@@ -23,6 +23,7 @@
     "compare": "node scripts/compare-step.mjs",
     "compare-all": "node scripts/compare-all.mjs",
     "compare-all:verbose": "node scripts/compare-all.mjs --verbose",
+    "validate:interop": "npm run build && node scripts/validate-interop.mjs",
     "download-samples": "node scripts/download-nist-samples.mjs"
   },
   "keywords": [

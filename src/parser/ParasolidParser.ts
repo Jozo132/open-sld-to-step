@@ -5203,7 +5203,7 @@ export class ParasolidParser {
         const shells: PsShell[] = faces.length > 0 ? [{
             id: 1,
             faces: faces.map(f => f.id),
-            closed: true,
+            closed: false,
         }] : [];
 
         const bodies: PsBody[] = shells.length > 0 ? [{

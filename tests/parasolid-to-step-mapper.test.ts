@@ -1,3 +1,5 @@
+/// <reference types="jest" />
+
 /**
  * parasolid-to-step-mapper.test.ts
  *
@@ -8,6 +10,7 @@ import {
     ParasolidToStepMapper,
     PsModel,
 } from '../src/step/ParasolidToStepMapper.js';
+import { isShellTopologicallyClosed } from '../src/step/validateTopology.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -38,6 +41,105 @@ function singleVertexModel(): PsModel {
         surfaces: [],
     };
 }
+
+function tetrahedronModel(): PsModel {
+    const model = emptyModel();
+    model.vertices = [
+        { id: 1, position: { x: 0, y: 0, z: 0 } },
+        { id: 2, position: { x: 1, y: 0, z: 0 } },
+        { id: 3, position: { x: 0, y: 1, z: 0 } },
+        { id: 4, position: { x: 0, y: 0, z: 1 } },
+    ];
+    const triangles = [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]];
+    for (const [index, triangle] of triangles.entries()) {
+        const loop = { id: index + 1, edges: [] as number[], senses: [] as boolean[] };
+        for (const [offset, start] of triangle.entries()) {
+            const end = triangle[(offset + 1) % triangle.length];
+            let edge = model.edges.find(candidate =>
+                (candidate.startVertex === start && candidate.endVertex === end) ||
+                (candidate.startVertex === end && candidate.endVertex === start));
+            if (!edge) {
+                const id = model.edges.length + 1;
+                edge = { id, startVertex: start, endVertex: end, curve: id, sense: true };
+                model.edges.push(edge);
+                model.curves.push({ id, curveType: 'line', params: {
+                    start: model.vertices[start - 1].position,
+                    end: model.vertices[end - 1].position,
+                } });
+            }
+            loop.edges.push(edge.id);
+            loop.senses.push(edge.startVertex === start);
+        }
+        model.loops.push(loop);
+        model.surfaces.push({ id: loop.id, surfaceType: 'plane', params: {} });
+        model.faces.push({ id: loop.id, surface: loop.id, outerLoop: loop.id, innerLoops: [], sense: true });
+    }
+    model.shells.push({ id: 1, faces: [1, 2, 3, 4], closed: true });
+    model.bodies.push({ id: 1, shells: [1] });
+    return model;
+}
+
+describe('shell topology validation', () => {
+    it('accepts a connected shell with opposite paired edge uses', () => {
+        const model = tetrahedronModel();
+        expect(isShellTopologicallyClosed(model, model.shells[0])).toBe(true);
+        const entities = new ParasolidToStepMapper().mapModel(model);
+        expect(entities.some(entity => entity.type === 'CLOSED_SHELL')).toBe(true);
+        expect(entities.some(entity => entity.type === 'MANIFOLD_SOLID_BREP')).toBe(true);
+    });
+
+    it('preserves a shell with a missing face as a surface model', () => {
+        const model = tetrahedronModel();
+        model.shells[0].faces.pop();
+        expect(isShellTopologicallyClosed(model, model.shells[0])).toBe(false);
+        const types = new ParasolidToStepMapper().mapModel(model).map(entity => entity.type);
+        expect(types).toContain('OPEN_SHELL');
+        expect(types).toContain('SHELL_BASED_SURFACE_MODEL');
+        expect(types).not.toContain('MANIFOLD_SOLID_BREP');
+    });
+
+    it('rejects broken traversal, missing references, duplicate IDs and repeated faces', () => {
+        const mutations: Array<(model: PsModel) => void> = [
+            model => { model.loops[0].senses[0] = !model.loops[0].senses[0]; },
+            model => { model.loops[0].senses.pop(); },
+            model => { model.edges[0].curve = 999; },
+            model => { model.vertices.pop(); },
+            model => { model.surfaces.pop(); },
+            model => { model.edges.push(model.edges[0]); },
+            model => { model.shells[0].faces.push(1); },
+        ];
+        for (const mutate of mutations) {
+            const model = tetrahedronModel();
+            mutate(model);
+            expect(isShellTopologicallyClosed(model, model.shells[0])).toBe(false);
+        }
+    });
+
+    it('does not promote an explicitly open shell to a solid', () => {
+        const model = tetrahedronModel();
+        model.shells[0].closed = false;
+        const entities = new ParasolidToStepMapper().mapModel(model);
+        expect(entities.some(entity => entity.type === 'MANIFOLD_SOLID_BREP')).toBe(false);
+        expect(entities.some(entity => entity.type === 'SHELL_BASED_SURFACE_MODEL')).toBe(true);
+    });
+
+    it('preserves all shells of a body without guessing void ownership', () => {
+        const model = tetrahedronModel();
+        model.shells.push({ id: 2, faces: [1], closed: false });
+        model.bodies[0].shells.push(2);
+        const entities = new ParasolidToStepMapper().mapModel(model);
+        const shells = entities.filter(entity => entity.type.endsWith('_SHELL'));
+        const surface = entities.find(entity => entity.type === 'SHELL_BASED_SURFACE_MODEL');
+        expect(surface!.attrs).toBe(`'',(#${shells[0].id},#${shells[1].id})`);
+    });
+
+    it('preserves the edge curve sense', () => {
+        const model = tetrahedronModel();
+        model.edges[0].sense = false;
+        const edge = new ParasolidToStepMapper().mapModel(model).find(entity => entity.type === 'EDGE_CURVE');
+        expect(edge!.attrs.endsWith(',.F.')).toBe(true);
+    });
+});
 
 // ── mapModel ──────────────────────────────────────────────────────────────────
 
@@ -82,6 +184,77 @@ describe('ParasolidToStepMapper.mapModel', () => {
         const second = mapper.mapModel(singleVertexModel());
         // IDs should start from 1 again
         expect(second[0].id).toBe(1);
+    });
+
+    it('emits standard complex unit and representation context records', () => {
+        const entities = new ParasolidToStepMapper().mapModel(singleVertexModel());
+        const output = ParasolidToStepMapper.toStepFile(entities);
+
+        expect(output).toContain('(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));');
+        expect(output).toContain('(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));');
+        expect(output).toContain('(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());');
+        expect(output).toMatch(/\(GEOMETRIC_REPRESENTATION_CONTEXT\(3\) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT\(\(#\d+\)\) GLOBAL_UNIT_ASSIGNED_CONTEXT\(\(#\d+,#\d+,#\d+\)\) REPRESENTATION_CONTEXT\('Context3D',''\)\);/);
+        expect(output).not.toContain('(LENGTH_UNIT,NAMED_UNIT,SI_UNIT)');
+    });
+
+    it('links PRODUCT to PRODUCT_CONTEXT rather than APPLICATION_CONTEXT', () => {
+        const entities = new ParasolidToStepMapper().mapModel(singleVertexModel());
+        const context = entities.find(entity => entity.type === 'PRODUCT_CONTEXT');
+        const product = entities.find(entity => entity.type === 'PRODUCT');
+
+        expect(context).toBeDefined();
+        expect(product!.attrs.endsWith(`,(#${context!.id})`)).toBe(true);
+    });
+
+    it('uses perpendicular reference directions for X-axis and oblique cylinders', () => {
+        for (const axis of [{ x: 1, y: 0, z: 0 }, { x: 1, y: 2, z: 3 }]) {
+            const model = singleVertexModel();
+            model.surfaces.push({ id: 1, surfaceType: 'cylinder', params: { axis, radius: 2 } });
+            const entities = new ParasolidToStepMapper().mapModel(model);
+            const cylinder = entities.find(entity => entity.type === 'CYLINDRICAL_SURFACE')!;
+            const placementId = Number(cylinder.attrs.match(/#(\d+)/)![1]);
+            const placement = entities.find(entity => entity.id === placementId)!;
+            const references = [...placement.attrs.matchAll(/#(\d+)/g)].map(match => Number(match[1]));
+            const directions = references.slice(1).map(id => {
+                const direction = entities.find(entity => entity.id === id)!;
+                return direction.attrs.match(/\(([^)]+)\)/)![1].split(',').map(Number);
+            });
+            const dot = directions[0].reduce((sum, component, index) => sum + component * directions[1][index], 0);
+            expect(dot).toBeCloseTo(0, 12);
+            expect(Math.hypot(...directions[1])).toBeCloseTo(1, 12);
+        }
+    });
+
+    it('rejects non-finite coordinates and zero placement axes', () => {
+        const model = singleVertexModel();
+        model.vertices[0].position.x = Infinity;
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('finite coordinates');
+        model.vertices[0].position.x = 0;
+        model.surfaces.push({ id: 1, surfaceType: 'cylinder', params: { axis: { x: 0, y: 0, z: 0 } } });
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('placement axis');
+    });
+
+    it('rejects unsupported curves and incomplete lines instead of fabricating geometry', () => {
+        const model = singleVertexModel();
+        model.curves.push({ id: 1, curveType: 'bspline', params: {} });
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('not supported yet');
+        model.curves[0].curveType = 'line';
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('start and end points');
+    });
+
+    it('rejects unsupported surfaces instead of writing placeholder control points', () => {
+        const model = singleVertexModel();
+        model.surfaces.push({ id: 1, surfaceType: 'bspline', params: {} });
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('not supported yet');
+    });
+
+    it('writes large and small values as STEP real literals', () => {
+        const model = singleVertexModel();
+        model.vertices[0].position = { x: 1e21, y: 1e-21, z: -1e22 };
+        const point = new ParasolidToStepMapper().mapModel(model).find(entity => entity.type === 'CARTESIAN_POINT');
+        expect(point!.attrs).toContain('1.E+21');
+        expect(point!.attrs).toContain('E-21');
+        expect(point!.attrs).toContain('-1.E+22');
     });
 
     it('normalizes degree-like cone half-angles to radians in STEP output', () => {
@@ -164,6 +337,11 @@ describe('ParasolidToStepMapper.toStepFile', () => {
     it('embeds the provided file name in FILE_NAME', () => {
         const output = ParasolidToStepMapper.toStepFile([], 'my_model.stp');
         expect(output).toContain('my_model.stp');
+    });
+
+    it('escapes apostrophes in the file name', () => {
+        const output = ParasolidToStepMapper.toStepFile([], "owner's model.stp");
+        expect(output).toContain("FILE_NAME('owner''s model.stp'");
     });
 
     it('contains FILE_SCHEMA with AUTOMOTIVE_DESIGN', () => {

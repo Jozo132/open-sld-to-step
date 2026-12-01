@@ -58,6 +58,8 @@
  *    with reduced geometry capabilities.
  */
 
+import { isShellTopologicallyClosed } from './validateTopology.js';
+
 // ── Parasolid entity stubs ────────────────────────────────────────────────────
 
 /** 3-D Cartesian point. */
@@ -121,6 +123,7 @@ export interface PsFace {
     outerLoop: number; // ref to PsLoop.id
     innerLoops: number[]; // ref to PsLoop.id
     sense: boolean;
+    unclassifiedBounds?: boolean;
 }
 
 /** Connected set of faces forming a shell. */
@@ -158,6 +161,7 @@ export interface StepEntity {
     type: string;
     /** Pre-serialised attribute list, e.g. `"'origin'",(0.,0.,0.)`. */
     attrs: string;
+    components?: Array<{ type: string; attrs: string }>;
 }
 
 // ── Mapper class ──────────────────────────────────────────────────────────────
@@ -186,16 +190,26 @@ export class ParasolidToStepMapper {
         return id;
     }
 
+    private addComplexEntity(components: NonNullable<StepEntity['components']>): number {
+        const id = this.nextId++;
+        this.entities.push({
+            id,
+            type: `(${components.map(component => component.type).join(',')})`,
+            attrs: '',
+            components,
+        });
+        return id;
+    }
+
     /**
      * Format a floating-point number for STEP output.
      * STEP requires at least one decimal digit (e.g. "0." not "0").
      */
     private static fmtFloat(v: number): string {
-        if (Number.isInteger(v)) return v.toFixed(1);
-        // Avoid excessive precision but keep accuracy
-        const s = v.toPrecision(15);
-        // Ensure a decimal point is present
-        return s.includes('.') ? s : s + '.';
+        if (!Number.isFinite(v)) throw new Error('STEP export requires finite coordinates and parameters.');
+        const [mantissa, exponent] = (Number.isInteger(v) ? v.toFixed(1) : v.toPrecision(15)).split(/[eE]/);
+        const real = mantissa.includes('.') ? mantissa : `${mantissa}.`;
+        return exponent === undefined ? real : `${real}E${exponent}`;
     }
 
     /** STEP output declares radians, so normalize degree-like stored cone angles. */
@@ -225,9 +239,35 @@ export class ParasolidToStepMapper {
         axisZ: { x: number; y: number; z: number },
         refX: { x: number; y: number; z: number },
     ): number {
+        const axisLength = Math.hypot(axisZ.x, axisZ.y, axisZ.z);
+        if (!Number.isFinite(axisLength) || axisLength < 1e-15) {
+            throw new Error('STEP export requires a nonzero finite placement axis.');
+        }
+        const axis = { x: axisZ.x / axisLength, y: axisZ.y / axisLength, z: axisZ.z / axisLength };
+        const projectReference = (direction: PsPoint): PsPoint => {
+            const projection = direction.x * axis.x + direction.y * axis.y + direction.z * axis.z;
+            return {
+                x: direction.x - projection * axis.x,
+                y: direction.y - projection * axis.y,
+                z: direction.z - projection * axis.z,
+            };
+        };
+        let reference = projectReference(refX);
+        const referenceLength = Math.hypot(reference.x, reference.y, reference.z);
+        if (!Number.isFinite(referenceLength)) {
+            throw new Error('STEP export requires a finite placement reference direction.');
+        }
+        if (referenceLength < 1e-15) {
+            const fallback = Math.abs(axis.x) <= Math.abs(axis.y) && Math.abs(axis.x) <= Math.abs(axis.z)
+                ? { x: 1, y: 0, z: 0 }
+                : Math.abs(axis.y) <= Math.abs(axis.z)
+                    ? { x: 0, y: 1, z: 0 }
+                    : { x: 0, y: 0, z: 1 };
+            reference = projectReference(fallback);
+        }
         const ptId = this.addPoint(label, origin.x, origin.y, origin.z);
-        const zId = this.addDirection('', axisZ.x, axisZ.y, axisZ.z);
-        const xId = this.addDirection('', refX.x, refX.y, refX.z);
+        const zId = this.addDirection('', axis.x, axis.y, axis.z);
+        const xId = this.addDirection('', reference.x, reference.y, reference.z);
         return this.addEntity('AXIS2_PLACEMENT_3D', `'${label}',#${ptId},#${zId},#${xId}`);
     }
 
@@ -243,6 +283,7 @@ export class ParasolidToStepMapper {
      */
     private emitContext(): {
         appCtxId: number;
+        prodCtxId: number;
         prodDefCtxId: number;
         geoCtxId: number;
     } {
@@ -269,9 +310,21 @@ export class ParasolidToStepMapper {
         );
 
         // Units: millimetres, radians, steradian
-        const mmId = this.addEntity('(LENGTH_UNIT,NAMED_UNIT,SI_UNIT)', '.MILLI.,.METRE.');
-        const radId = this.addEntity('(NAMED_UNIT,PLANE_ANGLE_UNIT,SI_UNIT)', '$,.RADIAN.');
-        const srId = this.addEntity('(NAMED_UNIT,SI_UNIT,SOLID_ANGLE_UNIT)', '$,.STERADIAN.');
+        const mmId = this.addComplexEntity([
+            { type: 'LENGTH_UNIT', attrs: '' },
+            { type: 'NAMED_UNIT', attrs: '*' },
+            { type: 'SI_UNIT', attrs: '.MILLI.,.METRE.' },
+        ]);
+        const radId = this.addComplexEntity([
+            { type: 'NAMED_UNIT', attrs: '*' },
+            { type: 'PLANE_ANGLE_UNIT', attrs: '' },
+            { type: 'SI_UNIT', attrs: '$,.RADIAN.' },
+        ]);
+        const srId = this.addComplexEntity([
+            { type: 'NAMED_UNIT', attrs: '*' },
+            { type: 'SI_UNIT', attrs: '$,.STERADIAN.' },
+            { type: 'SOLID_ANGLE_UNIT', attrs: '' },
+        ]);
 
         // Uncertainty measure
         const uncMeasId = this.addEntity(
@@ -280,12 +333,14 @@ export class ParasolidToStepMapper {
         );
 
         // Combined geometric context
-        const geoCtxId = this.addEntity(
-            '(GEOMETRIC_REPRESENTATION_CONTEXT,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT,GLOBAL_UNIT_ASSIGNED_CONTEXT,REPRESENTATION_CONTEXT)',
-            `'Context3D','',3,(#${uncMeasId}),(#${mmId},#${radId},#${srId})`,
-        );
+        const geoCtxId = this.addComplexEntity([
+            { type: 'GEOMETRIC_REPRESENTATION_CONTEXT', attrs: '3' },
+            { type: 'GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT', attrs: `(#${uncMeasId})` },
+            { type: 'GLOBAL_UNIT_ASSIGNED_CONTEXT', attrs: `(#${mmId},#${radId},#${srId})` },
+            { type: 'REPRESENTATION_CONTEXT', attrs: "'Context3D',''" },
+        ]);
 
-        return { appCtxId, prodDefCtxId, geoCtxId: geoCtxId };
+        return { appCtxId, prodCtxId, prodDefCtxId, geoCtxId: geoCtxId };
     }
 
     /**
@@ -296,12 +351,12 @@ export class ParasolidToStepMapper {
      */
     private emitProductMetadata(
         productName: string,
-        ctx: { appCtxId: number; prodDefCtxId: number },
+        ctx: { prodCtxId: number; prodDefCtxId: number },
     ): { prodDefShapeId: number } {
         // Product context is already emitted; grab its neighbours
         const prodId = this.addEntity(
             'PRODUCT',
-            `'${productName}','${productName}','',(#${ctx.appCtxId})`,
+            `'${productName}','${productName}','',(#${ctx.prodCtxId})`,
         );
         const pdfId = this.addEntity(
             'PRODUCT_DEFINITION_FORMATION',
@@ -386,24 +441,20 @@ export class ParasolidToStepMapper {
                     );
                     curveId = this.addEntity('LINE', `'',#${ptId},#${vecId}`);
                 } else {
-                    curveId = this.addEntity('LINE', "'',#1,#1");
+                    throw new Error(`STEP export requires start and end points for line ${c.id}.`);
                 }
             } else if (c.curveType === 'circle' && c.params && typeof c.params === 'object') {
-                const p = c.params as { center?: PsPoint; normal?: PsPoint; radius?: number };
+                const p = c.params as { center?: PsPoint; normal?: PsPoint; radius?: number; refDirection?: PsPoint };
                 const center = p.center ?? { x: 0, y: 0, z: 0 };
                 const normal = p.normal ?? { x: 0, y: 0, z: 1 };
                 const radius = p.radius ?? 1;
-                const axisId = this.addAxis2Placement('', center, normal, { x: 1, y: 0, z: 0 });
+                const axisId = this.addAxis2Placement('', center, normal, p.refDirection ?? { x: 1, y: 0, z: 0 });
                 curveId = this.addEntity(
                     'CIRCLE',
                     `'',#${axisId},${ParasolidToStepMapper.fmtFloat(radius)}`,
                 );
             } else {
-                // Fallback: stub B-spline
-                curveId = this.addEntity(
-                    'B_SPLINE_CURVE_WITH_KNOTS',
-                    `'',1,(#1,#1),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.`,
-                );
+                throw new Error(`STEP export for curve type "${c.curveType}" is not supported yet.`);
             }
             curveStepIds.set(c.id, curveId);
         }
@@ -417,7 +468,7 @@ export class ParasolidToStepMapper {
             if (sv === undefined || ev === undefined || cv === undefined) continue;
             const edgeId = this.addEntity(
                 'EDGE_CURVE',
-                `'',#${sv},#${ev},#${cv},.T.`,
+                `'',#${sv},#${ev},#${cv},${e.sense ? '.T.' : '.F.'}`,
             );
             edgeStepIds.set(e.id, edgeId);
         }
@@ -432,9 +483,9 @@ export class ParasolidToStepMapper {
                 case 'plane': {
                     const origin = (p.origin as PsPoint) ?? { x: 0, y: 0, z: 0 };
                     const normal = (p.normal as PsPoint) ?? { x: 0, y: 0, z: 1 };
-                    const refDir = normal.z !== 0
+                    const refDir = (p.refDirection as PsPoint) ?? (normal.z !== 0
                         ? { x: 1, y: 0, z: 0 }
-                        : { x: 0, y: 0, z: 1 };
+                        : { x: 0, y: 0, z: 1 });
                     const axisId = this.addAxis2Placement('', origin, normal, refDir);
                     surfId = this.addEntity('PLANE', `'',#${axisId}`);
                     break;
@@ -443,7 +494,7 @@ export class ParasolidToStepMapper {
                     const origin = (p.origin as PsPoint) ?? { x: 0, y: 0, z: 0 };
                     const axis = (p.axis as PsPoint) ?? { x: 0, y: 0, z: 1 };
                     const radius = (p.radius as number) ?? 1;
-                    const axisId = this.addAxis2Placement('', origin, axis, { x: 1, y: 0, z: 0 });
+                    const axisId = this.addAxis2Placement('', origin, axis, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
                     surfId = this.addEntity(
                         'CYLINDRICAL_SURFACE',
                         `'',#${axisId},${ParasolidToStepMapper.fmtFloat(radius)}`,
@@ -455,7 +506,7 @@ export class ParasolidToStepMapper {
                     const axis = (p.axis as PsPoint) ?? { x: 0, y: 0, z: 1 };
                     const radius = (p.radius as number) ?? 1;
                     const halfAngle = ParasolidToStepMapper.normalizePlaneAngle((p.halfAngle as number) ?? 0.5);
-                    const axisId = this.addAxis2Placement('', origin, axis, { x: 1, y: 0, z: 0 });
+                    const axisId = this.addAxis2Placement('', origin, axis, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
                     const f = ParasolidToStepMapper.fmtFloat;
                     surfId = this.addEntity(
                         'CONICAL_SURFACE',
@@ -466,7 +517,7 @@ export class ParasolidToStepMapper {
                 case 'sphere': {
                     const origin = (p.origin as PsPoint) ?? { x: 0, y: 0, z: 0 };
                     const radius = (p.radius as number) ?? 1;
-                    const axisId = this.addAxis2Placement('', origin, { x: 0, y: 0, z: 1 }, { x: 1, y: 0, z: 0 });
+                    const axisId = this.addAxis2Placement('', origin, (p.axis as PsPoint) ?? { x: 0, y: 0, z: 1 }, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
                     surfId = this.addEntity(
                         'SPHERICAL_SURFACE',
                         `'',#${axisId},${ParasolidToStepMapper.fmtFloat(radius)}`,
@@ -478,7 +529,7 @@ export class ParasolidToStepMapper {
                     const axis = (p.axis as PsPoint) ?? { x: 0, y: 0, z: 1 };
                     const majorR = (p.majorRadius as number) ?? 2;
                     const minorR = (p.minorRadius as number) ?? 0.5;
-                    const axisId = this.addAxis2Placement('', origin, axis, { x: 1, y: 0, z: 0 });
+                    const axisId = this.addAxis2Placement('', origin, axis, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
                     const f = ParasolidToStepMapper.fmtFloat;
                     surfId = this.addEntity(
                         'TOROIDAL_SURFACE',
@@ -487,10 +538,7 @@ export class ParasolidToStepMapper {
                     break;
                 }
                 default:
-                    surfId = this.addEntity(
-                        'B_SPLINE_SURFACE_WITH_KNOTS',
-                        `'',1,1,((#1)),(.UNSPECIFIED.),(.T.),(.T.),(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.`,
-                    );
+                    throw new Error(`STEP export for surface type "${s.surfaceType}" is not supported yet.`);
             }
             surfaceStepIds.set(s.id, surfId);
         }
@@ -525,7 +573,7 @@ export class ParasolidToStepMapper {
 
             const bounds: string[] = [];
             const outerBoundId = this.addEntity(
-                'FACE_OUTER_BOUND',
+                f.unclassifiedBounds ? 'FACE_BOUND' : 'FACE_OUTER_BOUND',
                 `'',#${outerLoopId},.T.`,
             );
             bounds.push(`#${outerBoundId}`);
@@ -550,13 +598,16 @@ export class ParasolidToStepMapper {
 
         // ── Map shells → CLOSED_SHELL / OPEN_SHELL ──────────────────────
         const shellStepIds = new Map<number, number>();
+        const closedShellIds = new Set<number>();
         for (const sh of model.shells) {
             const faceRefs = sh.faces
                 .map(fid => faceStepIds.get(fid))
                 .filter((id): id is number => id !== undefined)
                 .map(id => `#${id}`);
+            const closed = sh.closed && isShellTopologicallyClosed(model, sh);
+            if (closed) closedShellIds.add(sh.id);
             const shellId = this.addEntity(
-                sh.closed ? 'CLOSED_SHELL' : 'OPEN_SHELL',
+                closed ? 'CLOSED_SHELL' : 'OPEN_SHELL',
                 `'',(${faceRefs.join(',')})`,
             );
             shellStepIds.set(sh.id, shellId);
@@ -564,13 +615,16 @@ export class ParasolidToStepMapper {
 
         // ── Map bodies → MANIFOLD_SOLID_BREP ────────────────────────────
         const brepIds: number[] = [];
+        let hasSurfaceModels = false;
         for (const b of model.bodies) {
-            const firstShell = b.shells[0];
-            const shellId = firstShell !== undefined
-                ? shellStepIds.get(firstShell)
-                : undefined;
-            if (shellId === undefined) continue;
-            const brepId = this.addEntity('MANIFOLD_SOLID_BREP', `'',#${shellId}`);
+            const shells = b.shells.map(id => shellStepIds.get(id))
+                .filter((id): id is number => id !== undefined);
+            if (shells.length === 0) continue;
+            const solid = b.shells.length === 1 && closedShellIds.has(b.shells[0]);
+            const brepId = solid
+                ? this.addEntity('MANIFOLD_SOLID_BREP', `'',#${shells[0]}`)
+                : this.addEntity('SHELL_BASED_SURFACE_MODEL', `'',(${shells.map(id => `#${id}`).join(',')})`);
+            hasSurfaceModels ||= !solid;
             brepIds.push(brepId);
         }
 
@@ -583,7 +637,7 @@ export class ParasolidToStepMapper {
         if (brepIds.length > 0) {
             const items = brepIds.map(id => `#${id}`).join(',');
             const shapeRepId = this.addEntity(
-                'ADVANCED_BREP_SHAPE_REPRESENTATION',
+                hasSurfaceModels ? 'SHAPE_REPRESENTATION' : 'ADVANCED_BREP_SHAPE_REPRESENTATION',
                 `'',(#${originId},${items}),#${ctx.geoCtxId}`,
             );
 
@@ -623,14 +677,16 @@ export class ParasolidToStepMapper {
             'ISO-10303-21;',
             'HEADER;',
             `FILE_DESCRIPTION(('Open SLD-to-STEP conversion'),'2;1');`,
-            `FILE_NAME('${fileName}','${now}',(''),(''),'open-sld-to-step','','');`,
+            `FILE_NAME('${fileName.replace(/'/g, "''")}','${now}',(''),(''),'open-sld-to-step','','');`,
             `FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));`,
             'ENDSEC;',
             'DATA;',
         ].join('\n');
 
         const data = entities
-            .map(e => `#${e.id}=${e.type}(${e.attrs});`)
+            .map(entity => entity.components
+                ? `#${entity.id}=(${entity.components.map(component => `${component.type}(${component.attrs})`).join(' ')});`
+                : `#${entity.id}=${entity.type}(${entity.attrs});`)
             .join('\n');
 
         const footer = 'ENDSEC;\nEND-ISO-10303-21;';

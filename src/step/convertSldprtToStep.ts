@@ -8,8 +8,13 @@
 
 import { SldprtContainerParser } from '../parser/SldprtContainerParser.js';
 import { ParasolidParser } from '../parser/ParasolidParser.js';
+import { parseNativeTopology } from '../parser/ParasolidNativeTopology.js';
 import { ParasolidToStepMapper } from './ParasolidToStepMapper.js';
 import type { PsModel, StepEntity } from './ParasolidToStepMapper.js';
+
+export interface ConversionOptions {
+    topology?: 'inferred' | 'native';
+}
 
 /** Result of the end-to-end SLDPRT → STEP conversion. */
 export interface ConversionResult {
@@ -44,7 +49,11 @@ export interface ConversionResult {
 export function convertSldprtToStep(
     buf: Buffer,
     fileName = 'output.stp',
+    options: ConversionOptions = {},
 ): ConversionResult | null {
+    if (options.topology !== undefined && options.topology !== 'native' && options.topology !== 'inferred') {
+        throw new Error('Conversion topology must be native or inferred.');
+    }
     // Step 1–2: Extract Parasolid stream
     const extraction = SldprtContainerParser.extractParasolid(buf);
     if (!extraction) return null;
@@ -52,7 +61,7 @@ export function convertSldprtToStep(
     // Step 3: Parse the Parasolid binary transmit format
     const parser = new ParasolidParser(extraction.data);
     const header = parser.parseHeader();
-    const model = parser.parse();
+    const model = options.topology === 'native' ? parseNativeTopology(extraction.data) : parser.parse();
 
     // Step 4: Map to STEP entities
     const mapper = new ParasolidToStepMapper();

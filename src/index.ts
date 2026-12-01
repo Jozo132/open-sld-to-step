@@ -66,6 +66,10 @@ export type {
 export {
     ParasolidToStepMapper,
 } from './step/ParasolidToStepMapper.js';
+export { isShellTopologicallyClosed } from './step/validateTopology.js';
+export { parseNativeTopology } from './parser/ParasolidNativeTopology.js';
+export { readNativeRecords, NativeReadError } from './parser/ParasolidNativeReader.js';
+export type { NativeRecordStream } from './parser/ParasolidNativeReader.js';
 export type {
     PsModel,
     PsBody,
@@ -87,4 +91,5 @@ export {
 } from './step/convertSldprtToStep.js';
 export type {
     ConversionResult,
+    ConversionOptions,
 } from './step/convertSldprtToStep.js';

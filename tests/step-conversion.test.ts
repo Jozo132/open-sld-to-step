@@ -16,7 +16,7 @@ import { SldprtContainerParser } from '../src/parser/SldprtContainerParser.js';
 // ── Locate samples ──────────────────────────────────────────────────────────
 
 const ROOT = resolve(process.cwd());
-const DOWNLOADS_DIR = join(ROOT, 'downloads', 'nist');
+const DOWNLOADS_DIR = process.env.NIST_SAMPLES_DIR ?? join(ROOT, 'downloads', 'nist');
 
 function findSldprtFiles(dir: string): string[] {
     const results: string[] = [];
@@ -37,6 +37,9 @@ const ctc01Path = sampleFiles.find(filePath =>
 );
 const ctc02Path = sampleFiles.find(filePath =>
     basename(filePath).toLowerCase() === 'nist_ctc_02_asme1_rc_sw1802.sldprt',
+);
+const ctc03Path = sampleFiles.find(filePath =>
+    basename(filePath).toLowerCase() === 'nist_ctc_03_asme1_rc_sw1802.sldprt',
 );
 const ctc04Path = sampleFiles.find(filePath =>
     basename(filePath).toLowerCase() === 'nist_ctc_04_asme1_rd_sw1802.sldprt',
@@ -280,9 +283,9 @@ describe('ParasolidParser', () => {
         expect(header!.schemaId).toContain('SCH_');
     });
 
-    it('parses schema metadata from a real transmit file', () => {
-        if (!hasSamples) return;
-        const buf = readFileSync(sampleFiles[0]);
+    it('parses named schema metadata from CTC_01', () => {
+        if (!ctc01Path) return;
+        const buf = readFileSync(ctc01Path);
         const extraction = SldprtContainerParser.extractParasolid(buf);
         expect(extraction).not.toBeNull();
         if (!extraction) return;
@@ -2271,15 +2274,25 @@ describe('ParasolidParser', () => {
         expect(classes).toContain('BODY');
     });
 
-    it('counts entity records in a real transmit file', () => {
-        if (!hasSamples) return;
-        const buf = readFileSync(sampleFiles[0]);
+    it('counts marker-bearing entity records in CTC_01', () => {
+        if (!ctc01Path) return;
+        const buf = readFileSync(ctc01Path);
         const extraction = SldprtContainerParser.extractParasolid(buf);
         if (!extraction) return;
 
         const parser = new ParasolidParser(extraction.data);
         const counts = parser.countEntityRecords();
         expect(counts.pRecords + counts.qRecords).toBeGreaterThan(0);
+    });
+
+    it('extracts markerless CTC_03 without named schema classes', () => {
+        if (!ctc03Path) return;
+        const extraction = SldprtContainerParser.extractParasolid(readFileSync(ctc03Path));
+        expect(extraction).not.toBeNull();
+        const parser = new ParasolidParser(extraction!.data);
+        expect(parser.countEntityRecords()).toEqual({ pRecords: 0, qRecords: 0 });
+        expect(parser.parseSchemaMetadata()?.namedClasses).toEqual([]);
+        expect(parser.extractCoordinates().length).toBeGreaterThan(0);
     });
 
     it('extracts coordinates from a real transmit file', () => {
