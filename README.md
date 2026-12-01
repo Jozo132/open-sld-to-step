@@ -37,6 +37,29 @@ Supported native decoding includes:
 
 Native mode still rejects assemblies, configuration/Deltas selection, natural trim loops, fin-specific parameter curves, pcurves on offset/swept or general procedural supports, unsupported complex blend branches, and degenerate cones. Cavity-solid export remains unfinished; preserving multiple shells does not establish their nesting. Shared geometric-owner association lists are supported, not treated as transforms. This is not full cadmpeg feature parity. See [LEGAL.md](LEGAL.md) and [NOTICE](NOTICE) for provenance.
 
+### Recovered Intersection UV Caches
+
+`readNativeIntersectionUv(curve, records.nodes)` inspects a type-38 intersection node from `readNativeRecords`. This local clean-room recovery links its embedded `intersection_data` extension to type 204, its chart, both support surfaces, and its limits. It does not change geometry fitting or STEP output.
+
+| `uv_type` | One Sample Row |
+|-----------|----------------|
+| `2` | `[u0, v0]` on the first support |
+| `3` | `[u1, v1]` on the second support |
+| `4` | `[u0, v0, u1, v1]` on both supports |
+
+For `N` chart points, the cache contains `N` sample rows plus one row for each type-`T` limit: a start-limit row precedes the chart rows and an end-limit row follows them. The returned `chartSamples`, `startLimit` and `endLimit` preserve native chart order, raw surface parameters and angular winding. They are not millimetre-scaled, unwrapped, clamped to knot domains, or reversed to follow exported edge senses. Missing caches and unobserved encodings remain undecoded; inconsistent supported layouts throw `NativeReadError`. Chart counts are capped at 4096.
+
+The public NIST corpus contains 129 such records: 75 `LL`, 24 `HH`, 14 `LT` and 16 `TT` limit pairs. The decoder's UVs reconstruct chart points in 180 evaluable analytic/NURBS support-side checks (maximum residual about `3.55e-10 mm`) and limit endpoints in 52 checks (about `1.15e-13 mm`), using only an evaluation-time roundoff margin at finite NURBS boundaries. These are sample-position checks, not a proof of continuous trim equivalence. General procedural support evaluation remains unverified.
+
+The same graph investigation found that all 10,394 fins have null curve references. It also explained 14 FTC_10 intersection/face support-ID mismatches through distinct analytic carriers with byte-identical geometric fields. Such copies retain their identities; equal equations are not evidence that topology or parameter consumers may be merged.
+
+Reproduce the record-link and numerical checks after building:
+
+```sh
+node scripts/investigate216.mjs "/path/to/NIST-FTC-CTC-PMI-CAD-models"
+node scripts/investigate217.mjs "/path/to/NIST-FTC-CTC-PMI-CAD-models"
+```
+
 ## Commands
 
 | Command | Purpose |

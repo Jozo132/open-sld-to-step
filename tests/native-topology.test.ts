@@ -4,12 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NativeCursor, NativeReadError, readNativeRecords } from '../src/parser/ParasolidNativeReader.js';
+import { NativeCursor, NativeNode, NativeReadError, readNativeRecords } from '../src/parser/ParasolidNativeReader.js';
 import { nativeBaseSchemas } from '../src/parser/ParasolidNativeSchema.js';
 import { parseNativeTopology } from '../src/parser/ParasolidNativeTopology.js';
 import { fitNativeBlend, readNativeBlend } from '../src/parser/ParasolidNativeBlend.js';
 import { evaluateNativeCurve, projectNativeSurface } from '../src/parser/ParasolidNativeEvaluation.js';
-import { refineNativeChart, reuseNativeClosedTrack } from '../src/parser/ParasolidNativeIntersection.js';
+import { readNativeIntersectionUv, refineNativeChart, reuseNativeClosedTrack } from '../src/parser/ParasolidNativeIntersection.js';
 import { fitNativeSurfaceCurve } from '../src/parser/ParasolidNativeSurfaceCurve.js';
 import { ParasolidToStepMapper } from '../src/step/ParasolidToStepMapper.js';
 import { isShellTopologicallyClosed } from '../src/step/validateTopology.js';
@@ -114,6 +114,83 @@ describe('native schema framing', () => {
 });
 
 type TestNode = { kind: number; index: number; values: Record<string, number | number[]> };
+
+describe('native intersection parameter caches', () => {
+    function fixture(uvType: number, startType: number, endType: number, rows: number[][]): TestNode[] {
+        return [
+            { kind: 38, index: 2, values: { chart: 3, intersection_data: 4, start: 5, end: 6, surface: [7, 8] } },
+            { kind: 40, index: 3, values: { chart_count: 2, hvec: [0, 0, 0, 1, 1, 1] } },
+            { kind: 204, index: 4, values: { uv_type: uvType, values: rows.flat() } },
+            { kind: 41, index: 5, values: { type: startType, hvec: startType === 84 ? [0, 0, 0, 1, 0, 0] : [0, 0, 0] } },
+            { kind: 41, index: 6, values: { type: endType, hvec: endType === 84 ? [1, 1, 1, 1, 0, 0] : [1, 1, 1] } },
+            { kind: 50, index: 7, values: {} }, { kind: 51, index: 8, values: {} },
+        ];
+    }
+    const decode = (records: TestNode[]) => {
+        const nodes = new Map<number, NativeNode>();
+        for (const record of records) {
+            const fields = new Map<string, { type: string; count: number; bytes: Buffer }>();
+            for (const [name, value] of Object.entries(record.values)) {
+                const values = Array.isArray(value) ? value : [value];
+                const pointer = ['chart', 'intersection_data', 'start', 'end', 'surface'].includes(name);
+                const type = pointer ? 'p' : name === 'hvec' ? 'h' : name === 'chart_count' ? 'd' : ['type', 'uv_type'].includes(name) ? 'u' : 'f';
+                const bytes = Buffer.concat(values.map(value => pointer ? word(value) : type === 'd' ? integer(value) : type === 'u' ? Buffer.from([value]) : real(value)));
+                fields.set(name, { type, count: name === 'hvec' ? values.length / 3 : values.length, bytes });
+            }
+            nodes.set(record.index, new NativeNode(record.kind, record.index, 0, 0, fields));
+        }
+        return readNativeIntersectionUv(nodes.get(2)!, nodes);
+    };
+    it('decodes both support UV pairs with bracketed T limits and unchanged source units', () => {
+        const rows = [[-0.1, 0.002, 7 * Math.PI, -0.003], [0.2, 0.004, 8 * Math.PI, -0.005],
+            [0.6, 0.007, 9 * Math.PI, -0.008], [0.9, 0.01, 10 * Math.PI, -0.011]];
+        const result = decode(fixture(4, 84, 84, rows))!;
+        expect(result.surfaces).toEqual([7, 8]);
+        expect(result.chartSamples).toEqual(rows.slice(1, 3).map(row => ({ first: row.slice(0, 2), second: row.slice(2) })));
+        expect(result.startLimit).toEqual({ first: rows[0].slice(0, 2), second: rows[0].slice(2) });
+        expect(result.endLimit).toEqual({ first: rows[3].slice(0, 2), second: rows[3].slice(2) });
+    });
+    it('distinguishes first-only and second-only UVs for every admitted limit placement', () => {
+        for (const uvType of [2, 3]) for (const [start, end] of [[76, 76], [72, 72], [76, 84], [84, 76], [84, 84]]) {
+            const rows = [[0.1, -0.002], [0.3, -0.004]];
+            if (start === 84) rows.unshift([-0.01, -0.001]);
+            if (end === 84) rows.push([0.5, -0.006]);
+            const result = decode(fixture(uvType, start, end, rows))!;
+            const expected = rows.slice(start === 84 ? 1 : 0, start === 84 ? 3 : 2);
+            expect(result.chartSamples.map(sample => uvType === 2 ? sample.first : sample.second)).toEqual(expected);
+            expect(result.chartSamples.every(sample => uvType === 2 ? sample.second === undefined : sample.first === undefined)).toBe(true);
+            expect(Boolean(result.startLimit)).toBe(start === 84);
+            expect(Boolean(result.endLimit)).toBe(end === 84);
+        }
+    });
+    it('preserves endpoint roundoff instead of snapping native parameters to a guessed domain', () => {
+        const result = decode(fixture(3, 84, 84, [[-5e-15, 0], [0.2, 0], [0.8, 0], [1 + 5e-15, 0]]))!;
+        expect(result.startLimit!.second![0]).toBe(-5e-15);
+        expect(result.endLimit!.second![0]).toBe(1 + 5e-15);
+    });
+    it('rejects row mismatches, missing supports, non-finite UVs and malformed T limits', () => {
+        expect(() => decode(fixture(4, 84, 84, [[0, 0, 0, 0], [1, 1, 1, 1]]))).toThrow('rows disagree');
+        for (const value of [NaN, Infinity, -31415800000000]) expect(() => decode(fixture(2, 76, 76, [[value, 0], [1, 1]]))).toThrow('UV value');
+        const missing = fixture(2, 76, 76, [[0, 0], [1, 1]]);
+        missing[0].values.surface = [7, 99];
+        expect(() => decode(missing)).toThrow('Unresolved native intersection UV support');
+        const malformed = fixture(2, 84, 76, [[0, 0], [0.5, 0.5], [1, 1]]);
+        malformed[3].values.hvec = [0, 0, 0];
+        expect(() => decode(malformed)).toThrow('T-limit parameter layout');
+        const oversized = fixture(2, 76, 76, [[0, 0], [1, 1]]);
+        oversized[1].values.chart_count = 4097;
+        expect(() => decode(oversized)).toThrow('sample count');
+    });
+    it('leaves absent caches and unobserved encodings undecoded', () => {
+        const absent = fixture(2, 76, 76, [[0, 0], [1, 1]]);
+        absent[0].values.intersection_data = 1;
+        expect(decode(absent)).toBeUndefined();
+        delete absent[0].values.intersection_data;
+        expect(decode(absent)).toBeUndefined();
+        expect(decode(fixture(1, 76, 76, [[0, 0], [1, 1]]))).toBeUndefined();
+        expect(decode(fixture(2, 66, 76, [[0, 0], [1, 1]]))).toBeUndefined();
+    });
+});
 
 function nativeFixture(nodes: TestNode[]): Buffer {
     return stream(nodes.map(node => {

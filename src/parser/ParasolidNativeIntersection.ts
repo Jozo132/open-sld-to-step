@@ -3,6 +3,68 @@ import type { PsCurve, PsPoint, PsSurface } from '../step/ParasolidToStepMapper.
 import { add, cross, dot, fromPoint, NativeGeometryError, norm, projectNativeSurface, scale, sub, toPoint, unit } from './ParasolidNativeEvaluation.js';
 import type { Vec3 } from './ParasolidNativeEvaluation.js';
 import { NativeSpine } from './ParasolidNativeBlend.js';
+import { NativeCursor, NativeReadError, type NativeNode } from './ParasolidNativeReader.js';
+
+export interface NativeIntersectionUvSample {
+    first?: [number, number];
+    second?: [number, number];
+}
+
+export interface NativeIntersectionUvCache {
+    uvType: 2 | 3 | 4;
+    surfaces: [number, number];
+    chartSamples: NativeIntersectionUvSample[];
+    startLimit?: NativeIntersectionUvSample;
+    endLimit?: NativeIntersectionUvSample;
+}
+
+export function readNativeIntersectionUv(curve: NativeNode, nodes: ReadonlyMap<number, NativeNode>): NativeIntersectionUvCache | undefined {
+    const fail = (message: string): never => { throw new NativeReadError(message, curve.offset); };
+    if (curve.kind !== 38) return fail('Native UV cache requires an intersection curve');
+    const dataReference = curve.reference('intersection_data');
+    if (dataReference === undefined || dataReference === 1) return undefined;
+    const data = nodes.get(dataReference ?? 1);
+    if (data?.kind !== 204) return fail('Unresolved native intersection parameter data');
+    const uvType = data.scalar('uv_type');
+    if (uvType !== 2 && uvType !== 3 && uvType !== 4) return undefined;
+    const chart = nodes.get(curve.reference('chart') ?? 1);
+    if (chart?.kind !== 40) return fail('Unresolved native intersection parameter chart');
+    const points = chart.fields.get('hvec');
+    const count = chart.scalar('chart_count');
+    if (!points || points.type !== 'h' || count === undefined || !Number.isInteger(count) || count < 2 || count > 4096 || points.count !== count) {
+        return fail('Unsupported native intersection parameter sample count');
+    }
+    const limits = ['start', 'end'].map(name => nodes.get(curve.reference(name) ?? 1));
+    if (limits.some(limit => limit?.kind !== 41)) return fail('Unresolved native intersection parameter limit');
+    if (limits.some(limit => ![76, 72, 84].includes(limit!.scalar('type') ?? 0))) return undefined;
+    if (limits.some(limit => limit!.scalar('type') === 84 && (limit!.fields.get('hvec')?.type !== 'h' || limit!.fields.get('hvec')?.count !== 2))) {
+        return fail('Unsupported native T-limit parameter layout');
+    }
+    const startExtra = limits[0]!.scalar('type') === 84 ? 1 : 0;
+    const endExtra = limits[1]!.scalar('type') === 84 ? 1 : 0;
+    const stride = uvType === 4 ? 4 : 2;
+    const values = data.fields.get('values');
+    const expected = (count + startExtra + endExtra) * stride;
+    if (!values || values.type !== 'f' || values.count !== expected || values.bytes.length !== expected * 8) {
+        return fail('Native intersection UV rows disagree with chart and limits');
+    }
+    for (let index = 0; index < expected; index++) {
+        const value = values.bytes.readDoubleBE(index * 8);
+        if (!Number.isFinite(value) || value === -31415800000000) return fail('Unsupported native intersection UV value');
+    }
+    const supportField = curve.fields.get('surface');
+    if (!supportField || supportField.type !== 'p' || supportField.count !== 2) return fail('Unsupported native intersection UV supports');
+    const cursor = new NativeCursor(supportField.bytes);
+    const surfaces: [number, number] = [cursor.reference(), cursor.reference()];
+    if (surfaces.some(surface => surface === 1 || !nodes.has(surface))) return fail('Unresolved native intersection UV support');
+    const sample = (row: number): NativeIntersectionUvSample => {
+        const offset = row * stride * 8;
+        const pair = (relative: number): [number, number] => [values.bytes.readDoubleBE(offset + relative), values.bytes.readDoubleBE(offset + relative + 8)];
+        return { first: uvType === 3 ? undefined : pair(0), second: uvType === 2 ? undefined : pair(uvType === 4 ? 16 : 0) };
+    };
+    return { uvType, surfaces, chartSamples: Array.from({ length: count }, (_, index) => sample(index + startExtra)),
+        startLimit: startExtra ? sample(0) : undefined, endLimit: endExtra ? sample(count + startExtra) : undefined };
+}
 
 const TOLERANCE = 1e-5;
 type Node = { parameter: number; point: Vec3; tangent: Vec3 };

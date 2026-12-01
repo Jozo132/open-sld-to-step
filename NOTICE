@@ -133,6 +133,15 @@ Source map and modifications:
   endpoint projection and tangent predictor/Newton corrector tracing: a
   chord/32 step, 4096-point cap, minimum progress admission, chord parameters
   and subsequent cubic refinement. Coincident-end rings are not guessed.
+  readNativeIntersectionUv is a separate local format-recovery extension,
+  not a translation of upstream's intersection-data decoder. Correlating
+  schema-framed public NIST records with independently evaluated surfaces
+  establishes the observed type-204 UV layouts (first, second or both
+  supports), chart-row order and bracketing type-T limit parameter rows.
+  It preserves raw parameter units and winding, caps chart counts and
+  rejects inconsistent known layouts without changing geometry fitting.
+  Investigation scripts 216 and 217 retain the cross-record evidence and
+  numerical checks; unobserved encodings remain undecoded.
 
 All source paths above refer to the revision linked here:
 https://github.com/cadmpeg/cadmpeg/tree/0457f018a2073ac3b7d5931a8b2fcca0bfe51f11
