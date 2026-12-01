@@ -85,7 +85,7 @@ export interface PsVertex {
 /** Parametric curve representation (edge geometry). */
 export interface PsCurve {
     id: number;
-    /** 'line' | 'circle' | 'bspline' | 'unknown' */
+    /** 'line' | 'circle' | 'ellipse' | 'bspline' | 'unknown' */
     curveType: string;
     /** Raw parameter bytes / coefficients (to be fully decoded). */
     params: unknown;
@@ -112,6 +112,7 @@ export interface PsSurface {
 /** Loop of edges bounding a face. */
 export interface PsLoop {
     id: number;
+    vertex?: number;
     edges: number[]; // ordered list of PsEdge.id refs
     senses: boolean[]; // edge orientations within the loop
 }
@@ -400,7 +401,7 @@ export class ParasolidToStepMapper {
         );
 
         // ── Map vertices → CARTESIAN_POINT + VERTEX_POINT ──────────────
-        // Only emit vertices that are actually referenced by edges.
+        // Only emit vertices that are referenced by edges or vertex loops.
         // This avoids inflating the VERTEX_POINT count with extraction
         // artifacts (brute-force scan false-positives, etc.).
         // If no edges exist, emit all vertices for backward compatibility.
@@ -408,6 +409,9 @@ export class ParasolidToStepMapper {
         for (const e of model.edges) {
             usedVertexIds.add(e.startVertex);
             usedVertexIds.add(e.endVertex);
+        }
+        for (const loop of model.loops) {
+            if (loop.vertex !== undefined) usedVertexIds.add(loop.vertex);
         }
         const vertexStepIds = new Map<number, number>();
         for (const v of model.vertices) {
@@ -453,6 +457,47 @@ export class ParasolidToStepMapper {
                     'CIRCLE',
                     `'',#${axisId},${ParasolidToStepMapper.fmtFloat(radius)}`,
                 );
+            } else if (c.curveType === 'ellipse' && c.params && typeof c.params === 'object') {
+                const p = c.params as { center: PsPoint; normal: PsPoint; refDirection: PsPoint; majorRadius: number; minorRadius: number };
+                if (!p.center || !p.normal || !p.refDirection || !Number.isFinite(p.majorRadius) ||
+                    !Number.isFinite(p.minorRadius) || p.minorRadius <= 0 || p.majorRadius < p.minorRadius) {
+                    throw new Error(`STEP export requires a valid frame and ordered positive radii for ellipse ${c.id}.`);
+                }
+                const axisId = this.addAxis2Placement('', p.center, p.normal, p.refDirection);
+                curveId = this.addEntity('ELLIPSE', `'',#${axisId},${ParasolidToStepMapper.fmtFloat(p.majorRadius)},${ParasolidToStepMapper.fmtFloat(p.minorRadius)}`);
+            } else if (c.curveType === 'bspline' && c.params && typeof c.params === 'object') {
+                const p = c.params as { degree: number; controlPoints: PsPoint[]; knots: number[]; multiplicities: number[]; weights?: number[]; periodic?: boolean };
+                if (!Number.isInteger(p.degree) || p.degree < 1 || p.degree > 25 || !Array.isArray(p.controlPoints) ||
+                    p.controlPoints.length <= p.degree || !Array.isArray(p.knots) || !Array.isArray(p.multiplicities) ||
+                    p.knots.length < 2 || p.knots.length !== p.multiplicities.length ||
+                    !p.knots.every((knot, index) => Number.isFinite(knot) && (index === 0 || knot > p.knots[index - 1])) ||
+                    !p.multiplicities.every((value, index) => Number.isInteger(value) && value > 0 && value <=
+                        (index === 0 || index === p.knots.length - 1 ? p.degree + 1 : p.degree)) ||
+                    p.multiplicities.reduce((sum, value) => sum + value, 0) !== p.controlPoints.length + p.degree + 1 ||
+                    (p.weights !== undefined && (!Array.isArray(p.weights) || p.weights.length !== p.controlPoints.length ||
+                        !p.weights.every(weight => Number.isFinite(weight) && weight > 0))) ||
+                    (p.periodic !== undefined && typeof p.periodic !== 'boolean')) {
+                    throw new Error(`STEP export requires valid B-spline data for curve ${c.id}.`);
+                }
+                const controls = p.controlPoints.map(point => {
+                    if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) throw new Error(`Non-finite B-spline control point for curve ${c.id}.`);
+                    return `#${this.addPoint('', point.x, point.y, point.z)}`;
+                }).join(',');
+                const knots = p.knots.map(knot => ParasolidToStepMapper.fmtFloat(knot)).join(',');
+                const first = p.controlPoints[0];
+                const last = p.controlPoints[p.controlPoints.length - 1];
+                const closed = p.periodic || (first.x === last.x && first.y === last.y && first.z === last.z) ? '.T.' : '.F.';
+                const splineAttrs = `${p.degree},(${controls}),.UNSPECIFIED.,${closed},.U.`;
+                const knotAttrs = `(${p.multiplicities.join(',')}),(${knots}),.UNSPECIFIED.`;
+                curveId = p.weights ? this.addComplexEntity([
+                    { type: 'BOUNDED_CURVE', attrs: '' },
+                    { type: 'B_SPLINE_CURVE', attrs: splineAttrs },
+                    { type: 'B_SPLINE_CURVE_WITH_KNOTS', attrs: knotAttrs },
+                    { type: 'CURVE', attrs: '' },
+                    { type: 'GEOMETRIC_REPRESENTATION_ITEM', attrs: '' },
+                    { type: 'RATIONAL_B_SPLINE_CURVE', attrs: `(${p.weights.map(weight => ParasolidToStepMapper.fmtFloat(weight)).join(',')})` },
+                    { type: 'REPRESENTATION_ITEM', attrs: "''" },
+                ]) : this.addEntity('B_SPLINE_CURVE_WITH_KNOTS', `'',${splineAttrs},${knotAttrs}`);
             } else {
                 throw new Error(`STEP export for curve type "${c.curveType}" is not supported yet.`);
             }
@@ -475,11 +520,42 @@ export class ParasolidToStepMapper {
 
         // ── Map surfaces → surface entities with AXIS2_PLACEMENT_3D ─────
         const surfaceStepIds = new Map<number, number>();
-        for (const s of model.surfaces) {
+        const mapSurface = (s: PsSurface, depth = 0): number => {
+            const existing = surfaceStepIds.get(s.id);
+            if (existing !== undefined) return existing;
+            if (depth > 16) throw new Error('STEP surface support nesting exceeds the limit.');
             let surfId: number;
             const p = (s.params && typeof s.params === 'object') ? s.params as Record<string, unknown> : {};
 
             switch (s.surfaceType) {
+                case 'extrusion':
+                case 'revolution': {
+                    const profile = curveStepIds.get(p.profileCurve as number);
+                    if (profile === undefined) throw new Error(`STEP export requires a resolved profile for surface ${s.id}.`);
+                    const axis = (s.surfaceType === 'extrusion' ? p.direction : p.axis) as PsPoint;
+                    if (!axis || ![axis.x, axis.y, axis.z].every(Number.isFinite) || Math.abs(Math.hypot(axis.x, axis.y, axis.z) - 1) > 1e-6) {
+                        throw new Error(`STEP export requires a unit sweep axis for surface ${s.id}.`);
+                    }
+                    const direction = this.addEntity('DIRECTION', `'',(${[axis.x, axis.y, axis.z].map(ParasolidToStepMapper.fmtFloat).join(',')})`);
+                    if (s.surfaceType === 'extrusion') {
+                        const vector = this.addEntity('VECTOR', `'',#${direction},1.0`);
+                        surfId = this.addEntity('SURFACE_OF_LINEAR_EXTRUSION', `'',#${profile},#${vector}`);
+                    } else {
+                        const origin = p.origin as PsPoint;
+                        if (!origin || ![origin.x, origin.y, origin.z].every(Number.isFinite)) throw new Error(`STEP export requires a finite spin origin for surface ${s.id}.`);
+                        const point = this.addPoint('', origin.x, origin.y, origin.z);
+                        const placement = this.addEntity('AXIS1_PLACEMENT', `'',#${point},#${direction}`);
+                        surfId = this.addEntity('SURFACE_OF_REVOLUTION', `'',#${profile},#${placement}`);
+                    }
+                    break;
+                }
+                case 'offset': {
+                    const basis = model.surfaces.find(surface => surface.id === p.basisSurface);
+                    if (!basis || !Number.isFinite(p.distance)) throw new Error(`STEP export requires a finite offset and a resolved basis for surface ${s.id}.`);
+                    const support = mapSurface(basis, depth + 1);
+                    surfId = this.addEntity('OFFSET_SURFACE', `'',#${support},${ParasolidToStepMapper.fmtFloat(p.distance as number)},.U.`);
+                    break;
+                }
                 case 'plane': {
                     const origin = (p.origin as PsPoint) ?? { x: 0, y: 0, z: 0 };
                     const normal = (p.normal as PsPoint) ?? { x: 0, y: 0, z: 1 };
@@ -505,8 +581,10 @@ export class ParasolidToStepMapper {
                     const origin = (p.origin as PsPoint) ?? { x: 0, y: 0, z: 0 };
                     const axis = (p.axis as PsPoint) ?? { x: 0, y: 0, z: 1 };
                     const radius = (p.radius as number) ?? 1;
-                    const halfAngle = ParasolidToStepMapper.normalizePlaneAngle((p.halfAngle as number) ?? 0.5);
-                    const axisId = this.addAxis2Placement('', origin, axis, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
+                    const signedAngle = (p.halfAngle as number) ?? 0.5;
+                    const halfAngle = ParasolidToStepMapper.normalizePlaneAngle(Math.abs(signedAngle));
+                    const stepAxis = signedAngle < 0 ? { x: -axis.x, y: -axis.y, z: -axis.z } : axis;
+                    const axisId = this.addAxis2Placement('', origin, stepAxis, (p.refDirection as PsPoint) ?? { x: 1, y: 0, z: 0 });
                     const f = ParasolidToStepMapper.fmtFloat;
                     surfId = this.addEntity(
                         'CONICAL_SURFACE',
@@ -537,15 +615,61 @@ export class ParasolidToStepMapper {
                     );
                     break;
                 }
+                case 'bspline': {
+                    const grid = p.controlPoints as PsPoint[][];
+                    const weights = p.weights as number[][] | undefined;
+                    const validAxis = (degree: number, count: number, knots: number[], multiplicities: number[]) =>
+                        Number.isInteger(degree) && degree > 0 && degree <= 25 && count > degree &&
+                        Array.isArray(knots) && Array.isArray(multiplicities) && knots.length >= 2 && knots.length === multiplicities.length &&
+                        knots.every((knot, index) => Number.isFinite(knot) && (index === 0 || knot > knots[index - 1])) &&
+                        multiplicities.every((value, index) => Number.isInteger(value) && value > 0 && value <=
+                            (index === 0 || index === knots.length - 1 ? degree + 1 : degree)) &&
+                        multiplicities.reduce((sum, value) => sum + value, 0) === count + degree + 1;
+                    if (!Array.isArray(grid) || grid.length < 2 || !Array.isArray(grid[0]) ||
+                        !grid.every(row => Array.isArray(row) && row.length === grid[0].length) ||
+                        !validAxis(p.uDegree as number, grid.length, p.uKnots as number[], p.uMultiplicities as number[]) ||
+                        !validAxis(p.vDegree as number, grid[0].length, p.vKnots as number[], p.vMultiplicities as number[]) ||
+                        (weights !== undefined && (!Array.isArray(weights) || weights.length !== grid.length ||
+                            !weights.every(row => Array.isArray(row) && row.length === grid[0].length && row.every(weight => Number.isFinite(weight) && weight > 0))))) {
+                        throw new Error(`STEP export requires valid B-spline surface data for surface ${s.id}.`);
+                    }
+                    const controls = grid.map(row => `(${row.map(point => {
+                        if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) throw new Error(`Non-finite B-spline control point for surface ${s.id}.`);
+                        return `#${this.addPoint('', point.x, point.y, point.z)}`;
+                    }).join(',')})`).join(',');
+                    const f = ParasolidToStepMapper.fmtFloat;
+                    const splineAttrs = `${p.uDegree},${p.vDegree},(${controls}),.UNSPECIFIED.,${p.uPeriodic === true ? '.T.' : '.U.'},${p.vPeriodic === true ? '.T.' : '.U.'},.U.`;
+                    const knotAttrs = `(${(p.uMultiplicities as number[]).join(',')}),(${(p.vMultiplicities as number[]).join(',')}),(${(p.uKnots as number[]).map(f).join(',')}),(${(p.vKnots as number[]).map(f).join(',')}),.UNSPECIFIED.`;
+                    surfId = weights ? this.addComplexEntity([
+                        { type: 'BOUNDED_SURFACE', attrs: '' },
+                        { type: 'B_SPLINE_SURFACE', attrs: splineAttrs },
+                        { type: 'B_SPLINE_SURFACE_WITH_KNOTS', attrs: knotAttrs },
+                        { type: 'GEOMETRIC_REPRESENTATION_ITEM', attrs: '' },
+                        { type: 'RATIONAL_B_SPLINE_SURFACE', attrs: `(${weights.map(row => `(${row.map(f).join(',')})`).join(',')})` },
+                        { type: 'REPRESENTATION_ITEM', attrs: "''" },
+                        { type: 'SURFACE', attrs: '' },
+                    ]) : this.addEntity('B_SPLINE_SURFACE_WITH_KNOTS', `'',${splineAttrs},${knotAttrs}`);
+                    break;
+                }
                 default:
                     throw new Error(`STEP export for surface type "${s.surfaceType}" is not supported yet.`);
             }
             surfaceStepIds.set(s.id, surfId);
-        }
+            return surfId;
+        };
+        for (const surface of model.surfaces) mapSurface(surface);
 
         // ── Map loops → EDGE_LOOP + FACE_BOUND ─────────────────────────
         const loopStepIds = new Map<number, number>();
         for (const l of model.loops) {
+            if (l.vertex !== undefined) {
+                const vertexId = vertexStepIds.get(l.vertex);
+                if (vertexId === undefined || l.edges.length !== 0 || l.senses.length !== 0) {
+                    throw new Error(`STEP export requires one resolved vertex and no edges for vertex loop ${l.id}.`);
+                }
+                loopStepIds.set(l.id, this.addEntity('VERTEX_LOOP', `'',#${vertexId}`));
+                continue;
+            }
             const orientedEdges = l.edges.map((eid, idx) => {
                 const stepEdgeId = edgeStepIds.get(eid);
                 if (stepEdgeId === undefined) return '';

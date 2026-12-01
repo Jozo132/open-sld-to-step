@@ -20,9 +20,14 @@ export function isShellTopologicallyClosed(model: PsModel, shell: PsShell): bool
         if (!face || !surfaces.has(face.surface)) return false;
         for (const loopId of [face.outerLoop, ...face.innerLoops]) {
             const loop = loops.get(loopId);
-            if (!loop || usedLoops.has(loopId) || loop.edges.length === 0 ||
+            if (!loop || usedLoops.has(loopId) ||
                 loop.edges.length !== loop.senses.length) return false;
             usedLoops.add(loopId);
+            if (loop.vertex !== undefined) {
+                if (!vertices.has(loop.vertex) || loop.edges.length !== 0) return false;
+                continue;
+            }
+            if (loop.edges.length === 0) return false;
             let firstVertex: number | undefined;
             let previousVertex: number | undefined;
             for (const [index, edgeId] of loop.edges.entries()) {

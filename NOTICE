@@ -1,0 +1,149 @@
+open-sld-to-step contains TypeScript translations and adaptations of selected
+cadmpeg parsing and geometry algorithms. Credit for the upstream algorithms
+belongs to cadmpeg and its contributors.
+
+Upstream: https://github.com/cadmpeg/cadmpeg
+Reference revision: 0457f018a2073ac3b7d5931a8b2fcca0bfe51f11
+Upstream code license: Apache-2.0; the license text is included in LICENSE.
+
+Source map and modifications:
+
+- src/parser/ParasolidNativeSchema.ts is generated from
+  crates/cadmpeg-parasolid/src/records/base.rs. Rust field definitions and
+  version dispatch are translated to TypeScript tuples and lookup tables;
+  the generated module records the original source SHA-256.
+- src/parser/ParasolidNativeReader.ts adapts the schema-framing grammar from
+  crates/cadmpeg-parasolid/src/records.rs and records/primary.rs, with a
+  bounded TypeScript cursor, named field views and exceptions.
+- src/parser/ParasolidNativeTopology.ts adapts selected topology mappings
+  from crates/cadmpeg-codec-sldprt/src/brep/topology/nodes.rs and graph.rs,
+  and analytic carriers from crates/cadmpeg-parasolid/src/geometry.rs.
+  Ellipse source-radius ordering follows EllipseCurve::from_source_radii in
+  crates/cadmpeg-ir/src/geometry/analytic.rs. Changes include millimetre
+  PsModel parameters, explicit frame/radius checks, preservation of native
+  fin senses, and shared STEP anchors for vertexless circle/ellipse rings.
+  Vertex-only fin classification is translated from
+  crates/cadmpeg-parasolid/src/topology/fin.rs (FinForm::classify): preserve
+  query sense, self-linked cycles, null edge/partner and the named vertex.
+  PsLoop, topology validation and STEP writing are extended to carry this as
+  a VERTEX_LOOP, without constructing a zero-length edge. Cone reference
+  radii follow the nonnegative contract in the upstream geometry.rs mapper.
+  Stored intersection-chart reconstruction is translated from
+  crates/cadmpeg-codec-sldprt/src/brep/intersection.rs, specifically
+  ChartHeader::admitted, from_nodes_of and solved_curve: bounded point counts,
+  limit endpoint replacement, chord-length parameters, atomic reversal for
+  negative scales and degree-one B-spline controls. The recorded chordal
+  error is retained as metadata. Schema-framed fields replace upstream byte
+  scans; analytic refinement and bounded chartless tracing are detailed below.
+  A local extension shares a stored endpoint for closed, clamped B-spline
+  rings; open or unclamped splines are never closed by guessing an anchor.
+  Native spatial B_CURVE descriptors follow
+  crates/cadmpeg-codec-sldprt/src/brep/spline/nodes.rs; control-point and knot
+  semantics follow b_curve, spatial_poles and expand in
+  crates/cadmpeg-parasolid/src/geometry/nurbs.rs. Homogeneous coordinates are
+  divided by positive finite weights before metre-to-millimetre conversion;
+  distinct knots, multiplicities and periodicity are preserved. This port
+  caps degrees and array sizes and writes STEP rational complex entities.
+  Tensor-product B_SURFACE and
+  NURBS_SURF handling additionally translates b_surface and rows from the
+  same geometry/nurbs.rs module, preserving U-major pole order and per-axis
+  knots, periodicity and weights through STEP surface serialization.
+  src/parser/ParasolidNativeBlend.ts additionally translates the typed
+  constant-radius construction rules from brep/blend.rs: selector handling,
+  equal offset magnitudes, signed radii and support-normal reversals.
+  The same module translates blend_surface.rs's Spine, section Newton solve,
+  rational quadratic section poles, interpolating cubic patches, adaptive
+  512-patch subdivision, fit probes and face-vertex admission. Local changes
+  use PsModel carriers and the nurbs evaluator, retain fit error metadata,
+  bound section/sample counts and throw on unresolved constructions.
+  ParasolidNativeEvaluation.ts adapts native analytic support projection and
+  curve parameter conventions from brep/evaluation.rs and blend_surface.rs.
+  NURBS basis evaluation uses nurbs 1.1.1, copyright 2018 Standard Cyborg,
+  Inc., under MIT (https://github.com/standardcyborg/nurbs); the dependency
+  includes its license. It is a math library, not a CAD conversion backend.
+  Seeded NURBS support inversion translates
+  cadmpeg-ir/src/eval.rs::nurbs_surface_parameter_near_point: the 8x8 seed
+  grid, 24 bounded least-squares iterations and 12-step line search.
+  Local extensions compare cached global seeds on each query, use a guarded
+  distance-Hessian Newton correction, solve along active finite parameter
+  boundaries, and wrap explicitly periodic coordinates across their seams.
+  Rational partial derivatives use a polynomial homogeneous spline and the
+  quotient rule rather than the dependency's rational derivative evaluator.
+  Curve parameter clamping admits only roundoff-sized endpoint excursions.
+  ParasolidNativeIntersection.ts translates brep/chart_refine.rs's Newton
+  support projection, tangential-contact fallback, circular-arc Hermite
+  handles, greedy span merging and bounded adaptive splits. Acceptance and
+  blend-spine exclusion follow brep/index.rs::refine_intersections. Local
+  extensions admit NURBS supports and reject falsely converged clipped feet,
+  retaining source parameter domains and chordal-error admission.
+  BLEND_BOUND field admission and complementary contact-track selection
+  follow brep/blend.rs and brep/index.rs::chart_supports; direct track
+  projection follows brep/chart_refine.rs::project. Unlike the upstream
+  procedural center/foot solver in brep/blend_fit.rs::track_point, this
+  local adaptation projects onto a uniquely resolved, face-fitted rational
+  boundary curve, preserving native support order. Missing or ambiguous
+  face caches are not guessed; general procedural pipe/track evaluation
+  remains unfinished.
+  A local whole-ring extension reuses the fitted rational boundary directly
+  after bounded closure, source-distance and single-winding checks, rather
+  than fitting the same contact track again. It preserves source winding
+  and parameter bounds and excludes blend spines, bounded-curve bases and
+  swept profiles from this parameter remapping.
+  Native OFFSET_SURF admission translates brep/offset.rs::from_nodes_of and
+  transferable, preserving signed millimetre distances and the V/U status
+  guards. STEP output retains the basis as OFFSET_SURFACE rather than a
+  sampled approximation. Nested supports are bounded to sixteen levels.
+  The blend center fallback additionally translates blend_fit.rs::solve_center:
+  signed offset tangent-plane Newton steps, transversality and coincident-plane
+  guards, a 32-step cap and contact-radius admission. It shares the adaptive
+  section fitter and vertex checks; upstream's larger support-candidate and
+  exact-spine caches are not yet translated.
+  SWEPT_SURF/SPUN_SURF field admission follows brep/sweep.rs::from_nodes_of
+  and profile_parameter. Instead of the upstream fitted patch cache, STEP
+  retains exact SURFACE_OF_LINEAR_EXTRUSION/SURFACE_OF_REVOLUTION entities
+  with referenced profile geometry. Native face trims supply the boundaries.
+  TRIMMED_CURVE resolution translates brep/subset.rs::resolve and point_at:
+  evaluate stored native parameters (including metre-valued line parameters),
+  require coordinate-wise endpoint agreement within 1e-5 mm, retain the exact
+  basis geometry and parameter range. Local checks also verify native edge
+  endpoints and reject open bounded curves masquerading as vertexless rings.
+  Planar SP_CURVE support follows brep/sp_curve.rs::from_nodes_of and
+  surface_parameters, with planar homogeneous controls from
+  cadmpeg-parasolid/src/geometry/nurbs.rs::planar_poles. The local planar
+  lifting is exact affine control-point mapping, retaining degree, weights,
+  source knot parameters and periodicity, not fitted spatial samples.
+  ParasolidNativeSurfaceCurve.ts additionally translates sp_curve.rs's
+  surface_parameters, point_at, whole and crosses_one_knot_line, analytic
+  surface evaluation from brep/evaluation.rs, and brep/fit.rs's cubic
+  Hermite cache: fourth-order one-sided derivative stencils, seven departure
+  probes, the 1e-5 mm target with a quarter-budget sampling margin, source
+  knot breaks, shared smooth derivatives, corner multiplicities, 4096-span
+  cap and billionth-of-range minimum span. Local changes use PsModel and
+  nurbs, preserve native metre/angular/spline UV conventions directly,
+  attach fit metadata, canonicalize full analytic turns, and add unwrapped
+  quarter-period guards against angular and periodic-NURBS probe aliasing.
+  Analytic and NURBS supports are admitted; offset, swept and general
+  procedural pcurve supports are not yet translated. Sampled fit admission
+  is not a certified geometric error bound.
+  Signed circular cone export is a local exact STEP normalization: keep
+  the signed native angle for evaluation, reverse the emitted axis for a
+  negative angle and retain a positive STEP angle without changing the
+  natural-normal sense. Existing inferred degree-like angles still normalize.
+  Chartless analytic intersections additionally translate chart_refine.rs's
+  endpoint projection and tangent predictor/Newton corrector tracing: a
+  chord/32 step, 4096-point cap, minimum progress admission, chord parameters
+  and subsequent cubic refinement. Coincident-end rings are not guessed.
+
+All source paths above refer to the revision linked here:
+https://github.com/cadmpeg/cadmpeg/tree/0457f018a2073ac3b7d5931a8b2fcca0bfe51f11
+
+Native format knowledge also uses cadmpeg's docs/formats/parasolid.md,
+attributed to the cadmpeg project under CC-BY-4.0:
+https://github.com/cadmpeg/cadmpeg/blob/0457f018a2073ac3b7d5931a8b2fcca0bfe51f11/docs/formats/parasolid.md
+https://creativecommons.org/licenses/by/4.0/
+Documentation is condensed and implemented in a different language here.
+
+These are in-process TypeScript ports, not a cadmpeg runtime integration.
+No cadmpeg executable, proprietary vendor SDK or vendor binary is bundled
+or required. STEP ELLIPSE serialization is implemented locally using STEP
+entity semantics. This notice does not modify any license.

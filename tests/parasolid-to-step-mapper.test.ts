@@ -236,16 +236,20 @@ describe('ParasolidToStepMapper.mapModel', () => {
 
     it('rejects unsupported curves and incomplete lines instead of fabricating geometry', () => {
         const model = singleVertexModel();
-        model.curves.push({ id: 1, curveType: 'bspline', params: {} });
+        model.curves.push({ id: 1, curveType: 'unsupported', params: {} });
         expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('not supported yet');
+        model.curves[0].curveType = 'bspline';
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('valid B-spline data');
         model.curves[0].curveType = 'line';
         expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('start and end points');
     });
 
     it('rejects unsupported surfaces instead of writing placeholder control points', () => {
         const model = singleVertexModel();
-        model.surfaces.push({ id: 1, surfaceType: 'bspline', params: {} });
+        model.surfaces.push({ id: 1, surfaceType: 'unsupported', params: {} });
         expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('not supported yet');
+        model.surfaces[0].surfaceType = 'bspline';
+        expect(() => new ParasolidToStepMapper().mapModel(model)).toThrow('valid B-spline surface data');
     });
 
     it('writes large and small values as STEP real literals', () => {
